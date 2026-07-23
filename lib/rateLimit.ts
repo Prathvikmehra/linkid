@@ -1,25 +1,14 @@
-/**
- * Lightweight in-memory sliding-window rate limiter for Next.js API routes.
- *
- * Each call to `checkRateLimit` records a timestamp for the given key and
- * returns whether the caller has exceeded the allowed request count within
- * the rolling window.
- *
- * Suitable for single-instance deployments (local dev, single-container).
- * For multi-instance production, swap the internal store for a shared Redis
- * backend (e.g. Upstash) while keeping the same public interface.
- */
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
 
+type Duration = `${number} ms` | `${number} s` | `${number} m` | `${number} h` | `${number} d`;
+
+// --- In-Memory Fallback Implementation ---
 type WindowEntry = {
     timestamps: number[];
 };
 
 const store = new Map<string, WindowEntry>();
-
-// Periodic full-store sweep so keys added by one-off or rotating IPs do not
-// accumulate indefinitely. A sweep removes every key whose window has fully
-// expired, bounding Map growth to the number of distinct keys seen within one
-// rolling window rather than the lifetime of the process.
 let requestsSinceCleanup = 0;
 const CLEANUP_INTERVAL = 500; // sweep after every N requests
 
@@ -32,13 +21,7 @@ function sweepExpiredKeys(windowMs: number): void {
     }
 }
 
-/**
- * Check whether `key` has exceeded `limit` requests in the last
- * `windowMs` milliseconds.
- *
- * @returns `true` when the request is allowed, `false` when the limit is hit.
- */
-export function checkRateLimit(
+function checkRateLimitInMemory(
     key: string,
     limit: number,
     windowMs: number,
@@ -46,8 +29,6 @@ export function checkRateLimit(
     const now = Date.now();
     const cutoff = now - windowMs;
 
-    // Periodic sweep to prevent unbounded Map growth from rotating or
-    // one-off keys (e.g. rotating attacker IPs on an unauthenticated endpoint).
     requestsSinceCleanup++;
     if (requestsSinceCleanup >= CLEANUP_INTERVAL) {
         requestsSinceCleanup = 0;
@@ -60,7 +41,6 @@ export function checkRateLimit(
         store.set(key, entry);
     }
 
-    // Evict timestamps outside the current window.
     entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
 
     if (entry.timestamps.length >= limit) {
@@ -69,4 +49,59 @@ export function checkRateLimit(
 
     entry.timestamps.push(now);
     return true;
+}
+
+// --- Redis Implementation Setup ---
+const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
+const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+
+// We use a caching map to store Ratelimit instances because they are parameterized by window
+const ratelimiters = new Map<string, Ratelimit>();
+
+let redisClient: Redis | null = null;
+if (redisUrl && redisToken) {
+    try {
+        redisClient = new Redis({
+            url: redisUrl,
+            token: redisToken,
+        });
+    } catch (error) {
+        console.warn("Failed to initialize Upstash Redis client. Falling back to in-memory rate limiting.", error);
+    }
+}
+
+/**
+ * Check whether `key` has exceeded `limit` requests in the last
+ * `windowMs` milliseconds.
+ *
+ * @returns `true` when the request is allowed, `false` when the limit is hit.
+ */
+export async function checkRateLimit(
+    key: string,
+    limit: number,
+    windowMs: number,
+): Promise<boolean> {
+    if (redisClient) {
+        try {
+            const identifierString = `${windowMs} ms` as Duration;
+            
+            let limiter = ratelimiters.get(identifierString);
+            if (!limiter) {
+                limiter = new Ratelimit({
+                    redis: redisClient,
+                    limiter: Ratelimit.slidingWindow(limit, identifierString),
+                    analytics: false,
+                });
+                ratelimiters.set(identifierString, limiter);
+            }
+            
+            const { success } = await limiter.limit(key);
+            return success;
+        } catch (error) {
+            console.error("Redis rate limiting failed. Falling back to in-memory rate limit.", error);
+            // Fallthrough to in-memory on error to avoid breaking production if Redis goes down momentarily
+        }
+    }
+
+    return checkRateLimitInMemory(key, limit, windowMs);
 }
